@@ -89,7 +89,9 @@ flowchart TD
 | **SG · Scene Graph** | 业务场景、场景解释、相关知识点与直接关联原题。 | 从项目业务场景切入，保留场景高相关题，再与 MG 路合并去重与重排。 |
 | **TG · Trace Graph** | `intent / problem / when` 追问模式、知识点/场景挂载与真实先后顺序边 `OBSERVED_NEXT`。 | 按锚点召回历史自然触发的追问节点，供追问官结合候选人回答动态选用；删除会话时同步安全回滚。 |
 
-公开仓库包含检索引擎、24 道原创技术练习题、六道算法练习和虚构示例简历。默认使用练习题库，GraphRAG 需要自备有权使用的快照。将带运行清单的快照放在 `backend/graph/`，在 `.env` 或 `.env.local` 中设置 `GRAPH_RETRIEVAL_ENABLED=true` 及 `GRAPH_SNAPSHOT_PATH=graph/你的快照.zip`，重建后端后运行 `python scripts/check_graph_release.py` 校验。
+一键启动默认加载[公开题库快照](backend/graph/mgkg-45033-public-v1.zip)，包含 **23,013 道题、263 个知识点、56 个场景**。快照保留来源标注，已对凭证、联系方式和个人目录做脱敏。仓库另有 24 道原创技术练习题、六道算法题和虚构示例简历。
+
+从旧版本更新时，在现有 `.env.local` 或 `.env` 中将 `GRAPH_RETRIEVAL_ENABLED` 改为 `true`。若配置了已经不存在的快照路径，清空 `GRAPH_SNAPSHOT_PATH` 后重跑启动脚本。已有本地快照或显式指定路径的部署可继续使用自己的数据。代码沿用 MIT 许可证，题库内容的再利用遵循各来源的授权。
 
 <details>
 <summary>使用本地题库的离线检索实验（9,000 条样本 / 24 需求 / LLM 盲评）</summary>
@@ -196,7 +198,7 @@ DASHSCOPE_ASR_REFINE_MODEL=qwen3.8-omni-flash
 │   │       ├── interview_graph/ # LangGraph 建场图、回合图、终评子图与持久化 Checkpointer
 │   │       ├── interviewer_engine/ # 备题、检索、追问、评分、终评与防越界守卫
 │   │       └── ...              # stt / tts / feishu_* / session_deletion / resume_review / code_*
-│   ├── graph/                   # 本地 GraphRAG 运行快照目录
+│   ├── graph/                   # 随仓公开的 GraphRAG 题库快照
 │   ├── bundled/                 # 原创练习题、默认算法题库与示例简历
 │   ├── data/                    # 运行时数据、上传简历、TTS 缓存与自有题库覆盖
 │   └── sandbox/                 # 生产隔离判题镜像

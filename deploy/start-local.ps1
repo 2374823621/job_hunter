@@ -60,7 +60,7 @@ JWT_SECRET=$jwt
 POSTGRES_PASSWORD=$db
 DATABASE_URL=postgresql+psycopg2://face_agent:$db@postgres:5432/face_agent
 NEXT_PUBLIC_API_BASE=
-GRAPH_RETRIEVAL_ENABLED=false
+GRAPH_RETRIEVAL_ENABLED=true
 GRAPH_INCLUDE_DRAFTS=false
 "@ + [Environment]::NewLine)
     }

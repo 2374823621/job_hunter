@@ -28,6 +28,7 @@ __pycache__/
 !/backend/data/project_scenes.json
 /backend/graph/*
 !/backend/graph/.gitkeep
+!/backend/graph/mgkg-45033-public-v1.zip
 /backend/logs/
 /backend/scripts/build_problems.py
 

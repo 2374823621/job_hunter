@@ -25,11 +25,11 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     public_origin: str = ""  # 可选：单个对外域名，自动并入 CORS
 
-    # 配置并验证本地快照后启用 MG/KG。
-    graph_retrieval_enabled: bool = False
+    # 默认使用随仓快照，部署可指定自己的快照或关闭图谱检索。
+    graph_retrieval_enabled: bool = True
     graph_rerank_enabled: bool = True
     graph_rerank_shortlist: int = 30
-    graph_snapshot_path: str = "graph/mgkg-45033-active-v1.zip"
+    graph_snapshot_path: str = ""
     graph_include_drafts: bool = False
     graph_max_projects: int = 3
     graph_max_scene_seeds: int = 2

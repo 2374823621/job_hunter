@@ -63,8 +63,7 @@ jobs:
                   raise SystemExit(f"{path} did not become ready: {last_error}")
           PY
           cat /tmp/job_hunter-uvicorn.log
-      - name: Validate production graph snapshot when available
-        if: ${{ hashFiles('backend/graph/mgkg-45033-active-v1.zip') != '' }}
+      - name: Validate the bundled production graph snapshot
         env:
           APP_ENV: production
           GRAPH_RETRIEVAL_ENABLED: "true"
@@ -187,7 +186,6 @@ jobs:
           from app.services import knowledge_retrieval as kr
           from app.services.code_judger import judge
           from app.services.code_runner import available_languages
-          from app.services.job_roles import all_roles
           from app.services.question_bank import build_problem_view, load_problem_definitions, pick_coding_question
           from app.services.tg_graph import TraceGraphStore
 
@@ -198,12 +196,10 @@ jobs:
           assert len(overview["trend"]) == 7
           assert overview["user_totals"]["today_new_users"] >= 1
           assert overview["funnel"][0]["count"] == overview["quality"]["created"]
-          assert not settings.graph_retrieval_enabled
-          if not Path(settings.graph_snapshot_path).exists():
-              questions = kr.load_questions()
-              assert questions and all(q["question_id"].startswith("starter-") for q in questions)
-              for role in all_roles():
-                  assert kr.pick_bagu_questions(roles=[role], n=1), role
+          assert settings.graph_retrieval_enabled
+          questions = kr.load_questions()
+          assert len(questions) == 23013, len(questions)
+          assert kr.pick_bagu_questions(roles=["java_backend"], skills=["Redis"], n=3)
           assert pick_coding_question()
           assert {"python", "java", "cpp", "go"} <= set(available_languages())
           problems = load_problem_definitions()

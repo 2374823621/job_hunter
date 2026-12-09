@@ -32,21 +32,24 @@ def _load_snapshot(path: Path, include_drafts: bool, require_release: bool = Fal
 
 def _snapshot_path() -> Path:
     raw = str(settings.graph_snapshot_path or "").strip()
-    if not raw:
-        raise ValueError("graph snapshot path cannot be empty")
-    configured = Path(raw)
-    if configured.is_absolute():
+    configured = Path(raw) if raw else None
+    if configured is not None and configured.is_absolute():
         return configured
     # Prefer files bundled with the backend (also valid in the Docker image),
     # then repository-relative legacy/demo paths. Never depend on process cwd.
     backend = Path(__file__).resolve().parents[2]
-    bundled = backend / configured
-    if bundled.exists():
-        return bundled
-    source = backend.parent / configured
-    if source.exists():
-        return source
-    return bundled
+    paths = (configured,) if configured is not None else (
+        Path("graph/mgkg-45033-active-v1.zip"),
+        Path("graph/mgkg-45033-public-v1.zip"),
+    )
+    for path in paths:
+        bundled = backend / path
+        if bundled.exists():
+            return bundled
+        legacy = backend.parent / path
+        if legacy.exists():
+            return legacy
+    return backend / paths[-1]
 
 
 @lru_cache(maxsize=2)
