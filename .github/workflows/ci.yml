@@ -1,0 +1,232 @@
+name: Build and validate application
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install server dependencies
+        run: |
+          python -m pip install -U pip
+          grep -vi '^faster-whisper$' requirements.txt > /tmp/job_hunter-requirements-ci.txt
+          pip install -r /tmp/job_hunter-requirements-ci.txt
+      - name: Compile and import application
+        env:
+          APP_ENV: development
+        run: |
+          python -m compileall -q app scripts
+          python -c "from app.main import app; assert '/api/ready' in app.openapi()['paths']"
+      - name: Start application smoke test
+        env:
+          APP_ENV: development
+          DEBUG: "false"
+          DATABASE_URL: sqlite:///./data/ci-smoke.db
+          FEISHU_WS_ENABLED: "false"
+          GRAPH_INCLUDE_DRAFTS: "false"
+        run: |
+          uvicorn app.main:app --host 127.0.0.1 --port 8010 > /tmp/job_hunter-uvicorn.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import json
+          import time
+          from urllib.request import urlopen
+
+          for path in ("/api/health", "/api/ready"):
+              last_error = None
+              for _ in range(30):
+                  try:
+                      with urlopen(f"http://127.0.0.1:8010{path}", timeout=2) as response:
+                          payload = json.load(response)
+                      assert payload.get("status") in {"ok", "ready"}, payload
+                      break
+                  except Exception as exc:  # server may still be initializing
+                      last_error = exc
+                      time.sleep(1)
+              else:
+                  raise SystemExit(f"{path} did not become ready: {last_error}")
+          PY
+          cat /tmp/job_hunter-uvicorn.log
+      - name: Validate production graph snapshot when available
+        if: ${{ hashFiles('backend/graph/mgkg-45033-active-v1.zip') != '' }}
+        env:
+          APP_ENV: production
+          GRAPH_RETRIEVAL_ENABLED: "true"
+          DEBUG: "false"
+          GRAPH_INCLUDE_DRAFTS: "false"
+        run: python scripts/check_graph_release.py
+
+  sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated code runner
+        run: docker build -f backend/sandbox/Dockerfile -t job_hunter-code-runner:ci backend
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: docker-compose.yml:deploy/docker-compose.local.yml
+      COMPOSE_PROJECT_NAME: job_hunter-local
+      COMPOSE_PROFILES: bundled-db
+      JOB_HUNTER_ENV_FILE: .env.local
+      JOB_HUNTER_LOCAL_PORT: "18080"
+      HTTP_PORT: "18080"
+      HTTP_BIND_ADDRESS: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the documented local stack
+        run: ./deploy/start-local.sh
+      - name: Verify frontend, API proxy, account and model settings
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          base = "http://127.0.0.1:18080"
+          with urlopen(base, timeout=20) as response:
+              assert "<title>JobHunter" in response.read().decode()
+          for path, expected in (("/api/health", "ok"), ("/api/ready", "ready")):
+              with urlopen(base + path, timeout=10) as response:
+                  assert json.load(response)["status"] == expected
+          payload = json.dumps({"username": "ci_smoke_visitor", "password": "ci-smoke-password-1234"}).encode()
+          request = Request(base + "/api/auth/register", data=payload, headers={"Content-Type": "application/json"})
+          with urlopen(request, timeout=10) as response:
+              account = json.load(response)
+          headers = {"Authorization": "Bearer " + account["access_token"]}
+          for path in ("/api/auth/me", "/api/meta/job-catalog", "/api/settings/llm"):
+              with urlopen(Request(base + path, headers=headers), timeout=10) as response:
+                  assert response.status == 200
+          def get_json(path, user_headers=headers, data=None, method=None):
+              request = Request(base + path, data=data, method=method, headers=user_headers)
+              with urlopen(request, timeout=10) as response:
+                  return json.load(response)
+          assert get_json("/api/resume") == []
+          sample_info = get_json("/api/resume/sample")
+          assert sample_info["name"] == "林远航" and len(sample_info["projects"]) == 2
+          with urlopen(Request(base + sample_info["preview_url"], headers=headers), timeout=10) as response:
+              assert response.read().startswith(b"\x89PNG")
+          assert get_json("/api/resume") == []  # Preview is read-only.
+          sample = get_json("/api/resume/sample/use", data=b"", method="POST")
+          assert sample["is_sample"] and sample["has_file"] and len(sample["profile"]["projects"]) == 2
+          assert get_json("/api/resume/sample/use", data=b"", method="POST")["id"] == sample["id"]
+          assert get_json(f"/api/resume/{sample['id']}/pages")["pages"] == 1
+          other_payload = json.dumps({"username": "ci_second_visitor", "password": "ci-smoke-password-1234"}).encode()
+          other = get_json("/api/auth/register", {"Content-Type": "application/json"}, other_payload, "POST")
+          other_headers = {"Authorization": "Bearer " + other["access_token"]}
+          other_sample = get_json("/api/resume/sample/use", other_headers, b"", "POST")
+          assert other_sample["id"] != sample["id"]
+          for path, user_headers, expected in (
+              ("/api/resume/sample", {}, 401),
+              (f"/api/resume/{other_sample['id']}", headers, 404),
+          ):
+              try:
+                  get_json(path, user_headers)
+              except HTTPError as exc:
+                  assert exc.code == expected
+              else:
+                  raise AssertionError("Resume access boundary was bypassed")
+          boundary = "job_hunter-ci-upload"
+          pdf = Path("backend/bundled/default-resume.pdf").read_bytes()
+          body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="my-resume.pdf"\r\n'
+                  'Content-Type: application/pdf\r\n\r\n').encode() + pdf + f"\r\n--{boundary}--\r\n".encode()
+          uploaded = get_json("/api/resume/upload", {**headers, "Content-Type": "multipart/form-data; boundary=" + boundary}, body, "POST")
+          assert uploaded["is_sample"] is False
+          assert get_json("/api/resume")[0]["id"] == uploaded["id"]
+          print("Frontend, proxied API, account and settings are available")
+          PY
+      - name: Verify public data, coding and WebSocket routing
+        run: |
+          docker compose --env-file .env.local exec -T backend python - <<'PY'
+          import asyncio
+          import json
+          from pathlib import Path
+          import tempfile
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from websockets.asyncio.client import connect
+
+          from app.config import settings
+          from app.db import SessionLocal
+          from app.schemas.admin import AnalyticsQuery
+          from app.services.admin_analytics_service import AdminAnalyticsService
+          from app.services import knowledge_retrieval as kr
+          from app.services.code_judger import judge
+          from app.services.code_runner import available_languages
+          from app.services.job_roles import all_roles
+          from app.services.question_bank import build_problem_view, load_problem_definitions, pick_coding_question
+          from app.services.tg_graph import TraceGraphStore
+
+          with SessionLocal() as db:
+              overview = AdminAnalyticsService(db).overview(AnalyticsQuery())
+          assert overview["period"]["is_live"]
+          assert overview["period"]["end_date"] == str(datetime.now(ZoneInfo("Asia/Shanghai")).date())
+          assert len(overview["trend"]) == 7
+          assert overview["user_totals"]["today_new_users"] >= 1
+          assert overview["funnel"][0]["count"] == overview["quality"]["created"]
+          assert not settings.graph_retrieval_enabled
+          if not Path(settings.graph_snapshot_path).exists():
+              questions = kr.load_questions()
+              assert questions and all(q["question_id"].startswith("starter-") for q in questions)
+              for role in all_roles():
+                  assert kr.pick_bagu_questions(roles=[role], n=1), role
+          assert pick_coding_question()
+          assert {"python", "java", "cpp", "go"} <= set(available_languages())
+          problems = load_problem_definitions()
+          assert len(problems) == 6
+          for slug, cfg in problems.items():
+              assert build_problem_view(slug)
+              result = judge(cfg["reference"], slug)
+              assert result["final"] == "accepted", (slug, result)
+          wrong = "class Solution:\n    def maxSubArray(self, nums):\n        return 0\n"
+          assert judge(wrong, "maximum-subarray")["final"] == "wrong_answer"
+          with tempfile.TemporaryDirectory() as tmp:
+              store = TraceGraphStore(Path(tmp) / "tg.json")
+              assert store.stats()["nodes"] == 0
+          async def check_websocket():
+              async with connect("ws://nginx/ws/interview/1?token=invalid", open_timeout=10) as ws:
+                  message = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+                  assert message["type"] == "error" and message["status"] == 401
+          asyncio.run(check_websocket())
+          print("Public data, six coding references and WebSocket routing passed")
+          PY
+      - name: Show service logs
+        if: failure()
+        run: docker compose --env-file .env.local logs --no-color --tail=100
+      - name: Stop the isolated CI stack
+        if: always()
+        run: docker compose --env-file .env.local down --volumes

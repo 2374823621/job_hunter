@@ -1,0 +1,9 @@
+[Unit]
+Description=job_hunter HTTPS and storage health check
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/job_hunter/healthcheck.env
+ExecStart=/usr/local/sbin/job_hunter-healthcheck
+TimeoutStartSec=60

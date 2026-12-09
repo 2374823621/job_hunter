@@ -1,0 +1,13 @@
+# Optional bridge to a JobHunter jobs service on the Windows host.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5434:5432"
+  nginx:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      JOBHUNTER_GATEWAY_TOKEN: ${JOBHUNTER_GATEWAY_TOKEN:?set the JobHunter gateway token}
+      NGINX_ENVSUBST_FILTER: "^JOBHUNTER_GATEWAY_TOKEN$"
+    volumes:
+      - ./deploy/jobhunter.conf.template:/etc/nginx/templates/jobhunter/jobhunter.conf.template:ro

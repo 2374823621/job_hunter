@@ -1,0 +1,11 @@
+[Unit]
+Description=job_hunter PostgreSQL, uploads and configuration backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/job_hunter-backup
+TimeoutStartSec=600
+Nice=10
+IOSchedulingClass=idle

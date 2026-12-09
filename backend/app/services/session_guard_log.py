@@ -1,0 +1,46 @@
+"""会话级兜底 / 门禁事件日志（append-only JSONL）。
+
+与 create_timing_log 互补：
+- logs/create_trace/{session_id}.json   — 创建阶段分步耗时
+- logs/session_guard/{session_id}.jsonl — 全生命周期兜底与硬门禁事件
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+from app.observability.safe_files import append_text_soft
+
+_GUARD_DIR = Path(__file__).resolve().parents[2] / "logs" / "session_guard"
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def log_guard(session_id: int | None, event: str, **detail) -> None:
+    """记录一条兜底/门禁事件；session_id 缺失时写入 session_guard/_anonymous.jsonl。"""
+    if not event:
+        return
+    sid = int(session_id) if session_id else 0
+    path = _GUARD_DIR / (f"{sid}.jsonl" if sid else "_anonymous.jsonl")
+    row = {
+        "ts": _now(),
+        "session_id": sid or None,
+        "event": event,
+        **{k: v for k, v in detail.items() if v is not None},
+    }
+    append_text_soft(path, json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def delete_guard_log(session_id: int) -> bool:
+    """Remove logs/session_guard/{session_id}.jsonl for a validated session_id."""
+    sid = int(session_id)
+    if sid <= 0:
+        raise ValueError(f"invalid session_id: {session_id}")
+    path = _GUARD_DIR / f"{sid}.jsonl"
+    if path.exists():
+        path.unlink()
+        return True
+    return False

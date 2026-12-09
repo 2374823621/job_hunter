@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+node_modules
+.next
+out
+build
+coverage
+shots
+tests
+*.tsbuildinfo
+*.log
+public/_preview_orig

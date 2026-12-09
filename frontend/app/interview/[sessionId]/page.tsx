@@ -1,0 +1,740 @@
+"use client";
+
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import { type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+
+import CodeEditor, { type CodingProblem } from "@/components/CodeEditor";
+import AnswerComposer, { type AnswerComposerHandle } from "@/components/interview/AnswerComposer";
+import DisconnectOverlay from "@/components/interview/DisconnectOverlay";
+import InterviewFinalizingPanel from "@/components/interview/InterviewFinalizingPanel";
+import InterviewStagePanel from "@/components/interview/InterviewStagePanel";
+import MessageTimeline, { type ChatMsg } from "@/components/interview/MessageTimeline";
+import { Badge, ErrorBanner, IconSparkles, Logo } from "@/components/ui";
+import s from "@/components/interview/InterviewWorkspace.module.css";
+import { useToast } from "@/components/Toast";
+import { ApiError, api, getToken, newSubmissionId } from "@/lib/api";
+import { friendlyInterviewError } from "@/lib/interviewError";
+import { streamPost } from "@/lib/sse";
+import { useInterviewWebSocket } from "@/hooks/useInterviewWebSocket";
+import { useVoiceEnabled } from "@/lib/voice";
+import { loadDraft, removeDraft, saveDraft } from "@/lib/drafts";
+
+type SessionInfo = {
+  session_id: number;
+  status: string;
+  stage: string;
+  cursor?: number;
+  history: ChatMsg[];
+  history_len?: number;
+  topics: string[];
+  current_coding: CodingProblem | null;
+  rounds_used: number;
+  total_rounds: number;
+  version: number;
+  processing: boolean;
+  last_submission_id?: string | null;
+};
+
+function progressKey(d: {
+  stage: string;
+  cursor?: number;
+  rounds_used: number;
+  history?: ChatMsg[];
+  history_len?: number;
+}): string {
+  const hLen = typeof d.history_len === "number" ? d.history_len : (d.history?.length ?? 0);
+  const cur = typeof d.cursor === "number" ? d.cursor : -1;
+  return `${d.stage}|${cur}|${d.rounds_used}|${hLen}`;
+}
+type StreamDone = {
+  message: string;
+  stage: string;
+  status: string;
+  finished: boolean;
+};
+
+const TTS_KEY = "fa_tts_autoplay";
+
+function ResizableCodingFrame({ children }: { children: ReactNode }) {
+  const [height, setHeight] = useState<number | null>(null);
+  const drag = useRef<{ y: number; h: number } | null>(null);
+
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    const box = e.currentTarget.parentElement;
+    if (!box) return;
+    drag.current = { y: e.clientY, h: box.getBoundingClientRect().height };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  };
+  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!drag.current) return;
+    const next = drag.current.h + (drag.current.y - e.clientY);
+    const max = typeof window === "undefined" ? next : window.innerHeight * 0.9;
+    setHeight(Math.round(Math.min(Math.max(next, 240), max)));
+  };
+  const onPointerUp = () => {
+    drag.current = null;
+  };
+
+  return (
+    <div
+      className="relative w-full"
+      style={{ height: height ?? "58vh", minHeight: 240, maxHeight: "90vh" }}
+    >
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="拖动调整编辑器高度"
+        title="拖动调整高度"
+        className="absolute -top-1 left-0 right-0 z-10 flex h-3 cursor-ns-resize touch-none items-center justify-center"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+      >
+        <span className="h-1 w-12 rounded-full bg-zinc-300 dark:bg-zinc-600" />
+      </div>
+      <div className="h-full min-h-0">{children}</div>
+    </div>
+  );
+}
+
+export default function ChatPage() {
+  const params = useParams();
+  const sessionId = params.sessionId as string;
+  const router = useRouter();
+  const toast = useToast();
+  const [info, setInfo] = useState<SessionInfo | null>(null);
+  const [msgs, setMsgs] = useState<ChatMsg[]>([]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  // 最后一题的总结文本会先于终评报告完成。单靠 info.processing 会让
+  // 流式文本已经结束后仍显示“正在评估”的三个点，因此单独记录终评阶段。
+  const [finalizing, setFinalizing] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [openingReport, setOpeningReport] = useState(false);
+  const [quitting, setQuitting] = useState(false);
+  const [disconnected, setDisconnected] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [ttsAutoPlay, setTtsAutoPlay] = useState(false);
+  const voiceEnabled = useVoiceEnabled();
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<AnswerComposerHandle>(null);
+
+  const typeBuf = useRef("");
+  const typeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pendingDone = useRef<StreamDone | null>(null);
+  const streamedText = useRef("");
+  const sawToken = useRef(false);
+  const sendingRef = useRef(false);
+  const streamingRef = useRef(false);
+  const finalizingRef = useRef(false);
+  const finalizingSinceRef = useRef(0);
+  const pendingSubmission = useRef<{ id: string; text: string; version: number; progress?: string } | null>(null);
+  const terminalRef = useRef(false);
+  const [draftSession, setDraftSession] = useState<string | null>(null);
+
+  useEffect(() => {
+    const saved = loadDraft<{ text: string; pending: typeof pendingSubmission.current }>(`answer:${sessionId}`);
+    setInput(saved?.text ?? "");
+    pendingSubmission.current = saved?.pending ?? null;
+    setDraftSession(sessionId);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (draftSession === sessionId) saveDraft(`answer:${sessionId}`, { text: input, pending: pendingSubmission.current });
+  }, [input, sessionId, draftSession]);
+
+  const acknowledge = useCallback(() => {
+    const pending = pendingSubmission.current;
+    if (!pending) return;
+    pendingSubmission.current = null;
+    setInput((value) => value.trim() === pending.text ? "" : value);
+    removeDraft(`answer:${sessionId}`);
+  }, [sessionId]);
+
+  const acceptSnapshot = useCallback((d: SessionInfo) => {
+    if (terminalRef.current && d.status !== "finished" && d.stage !== "FINISHED") return;
+    const snapProgress = progressKey(d);
+    if (pendingSubmission.current?.id === d.last_submission_id) {
+      acknowledge();
+    } else if (!d.processing && pendingSubmission.current) {
+      const pending = pendingSubmission.current;
+      const progressed = Boolean(pending.progress && pending.progress !== snapProgress);
+      if (d.status !== "active" || progressed) {
+        // Business progress advanced or session ended: old pending ID is no longer retryable.
+        pendingSubmission.current = null;
+      } else {
+        // Previous attempt failed/expired before DB commit: keep original submission_id so retry
+        // resumes the same LangGraph checkpoint thread_id, while refreshing expected_version.
+        pendingSubmission.current = { ...pending, version: d.version, progress: snapProgress };
+        saveDraft(`answer:${sessionId}`, { text: pending.text, pending: pendingSubmission.current });
+      }
+    }
+    setInfo(d);
+    setMsgs(d.history);
+    if (d.stage === "SUMMARIZING") setFinalizing(true);
+    if (d.status === "finished" || d.stage === "FINISHED") {
+      terminalRef.current = true;
+      setFinalizing(false);
+    }
+    setDisconnected(false);
+  }, [acknowledge, sessionId]);
+
+  useEffect(() => {
+    sendingRef.current = sending;
+  }, [sending]);
+  useEffect(() => {
+    streamingRef.current = streaming;
+  }, [streaming]);
+  useEffect(() => {
+    finalizingRef.current = finalizing;
+    if (finalizing && !finalizingSinceRef.current) {
+      finalizingSinceRef.current = Date.now();
+    } else if (!finalizing) {
+      finalizingSinceRef.current = 0;
+    }
+  }, [finalizing]);
+
+  useEffect(() => {
+    if (!voiceEnabled) {
+      setTtsAutoPlay(false);
+      return;
+    }
+    try {
+      setTtsAutoPlay(localStorage.getItem(TTS_KEY) === "1");
+    } catch {
+      setTtsAutoPlay(false);
+    }
+  }, [voiceEnabled]);
+
+  const refreshSession = useCallback(async () => {
+    try {
+      const d = await api<SessionInfo>(`/api/interview/session/${sessionId}`);
+      // WebSocket 的 done 事件偶尔可能在问题已经落库后丢失。此时服务端
+      // 快照是最终事实：同一 submission 已确认且没有 pending operation，
+      // 必须关闭前端 loading，否则会一直停留在“准备下一问”。
+      const pending = pendingSubmission.current;
+      if (pending && pending.id === d.last_submission_id && !d.processing) {
+        if (typeTimer.current) {
+          clearInterval(typeTimer.current);
+          typeTimer.current = null;
+        }
+        typeBuf.current = "";
+        pendingDone.current = null;
+        sawToken.current = false;
+        sendingRef.current = false;
+        streamingRef.current = false;
+        setSending(false);
+        setStreaming(false);
+      } else if (
+        finalizingRef.current &&
+        !d.processing &&
+        d.status === "active" &&
+        d.stage !== "SUMMARIZING" &&
+        d.stage !== "FINISHED" &&
+        finalizingSinceRef.current > 0 &&
+        Date.now() - finalizingSinceRef.current > 8000
+      ) {
+        // 服务端已经释放锁且未进入终评/结束（如超时过期或异常回滚），
+        // 主动退出“正在生成报告”转圈，恢复输入框让用户可直接重试（保留原 submission_id 断点续跑）。
+        if (typeTimer.current) {
+          clearInterval(typeTimer.current);
+          typeTimer.current = null;
+        }
+        typeBuf.current = "";
+        streamedText.current = "";
+        pendingDone.current = null;
+        sawToken.current = false;
+        sendingRef.current = false;
+        streamingRef.current = false;
+        finalizingRef.current = false;
+        finalizingSinceRef.current = 0;
+        setSending(false);
+        setStreaming(false);
+        setFinalizing(false);
+        toast.err("报告生成超时或中断，前面的作答已完整保存，请直接重新点击提交生成报告");
+      }
+      acceptSnapshot(d);
+    } catch {
+      setDisconnected(true);
+    }
+  }, [sessionId, acceptSnapshot, toast]);
+
+  const finishTyping = useCallback(
+    (out: StreamDone) => {
+      if (typeTimer.current) {
+        clearInterval(typeTimer.current);
+        typeTimer.current = null;
+      }
+      pendingDone.current = null;
+      streamedText.current = "";
+      setStreaming(false);
+      setSending(false);
+      setFinalizing((current) => {
+        const finished = out.finished || out.status === "finished" || out.stage === "FINISHED";
+        return finished ? false : current || out.stage === "SUMMARIZING";
+      });
+      setMsgs((m) => {
+        const last = m[m.length - 1];
+        if (last && last.role === "interviewer" && last.streaming) {
+          return [...m.slice(0, -1), { ...last, streaming: false }];
+        }
+        return m;
+      });
+      void refreshSession();
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    },
+    [finalizing, refreshSession]
+  );
+
+  const startTypeTimer = useCallback(() => {
+    if (typeTimer.current) return;
+    typeTimer.current = setInterval(() => {
+      if (typeBuf.current) {
+        const step = typeBuf.current.length > 24 ? 2 : 1;
+        const ch = typeBuf.current.slice(0, step);
+        typeBuf.current = typeBuf.current.slice(step);
+        setMsgs((m) => {
+          const last = m[m.length - 1];
+          if (last && last.role === "interviewer" && last.streaming) {
+            return [...m.slice(0, -1), { ...last, text: last.text + ch }];
+          }
+          return [...m, { role: "interviewer", text: ch, streaming: true }];
+        });
+        return;
+      }
+      if (pendingDone.current) finishTyping(pendingDone.current);
+    }, 16);
+  }, [finishTyping]);
+
+  const handleStreamToken = useCallback(
+    (t: string) => {
+      if (terminalRef.current) return;
+      sawToken.current = true;
+      streamedText.current += t;
+      if (streamedText.current.includes("本轮面试已全部结束") || streamedText.current.includes("汇总你的表现")) {
+        setFinalizing(true);
+      }
+      setStreaming(true);
+      typeBuf.current += t;
+      startTypeTimer();
+    },
+    [startTypeTimer]
+  );
+
+  const handleStreamDone = useCallback(
+    (raw: StreamDone) => {
+      acknowledge();
+      const finished = raw.finished || raw.status === "finished" || raw.stage === "FINISHED";
+      if (raw.stage === "SUMMARIZING") setFinalizing(true);
+      if (finished) setFinalizing(false);
+      if (finished) {
+        terminalRef.current = true;
+        // done 已经携带最终状态，先更新 UI，不等待下一次轮询才显示结束页。
+        setInfo((current) => current ? {
+          ...current,
+          status: raw.status || "finished",
+          stage: raw.stage || "FINISHED",
+          processing: false,
+        } : current);
+      }
+      if (sawToken.current) {
+        pendingDone.current = raw;
+        if (!typeBuf.current) finishTyping(raw);
+        return;
+      }
+      setSending(false);
+      setStreaming(false);
+      setMsgs((m) => [...m, { role: "interviewer", text: raw.message }]);
+      void refreshSession();
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    },
+    [acknowledge, finishTyping, refreshSession]
+  );
+
+  const handleStreamError = useCallback(
+    (msg: string) => {
+      if (typeTimer.current) {
+        clearInterval(typeTimer.current);
+        typeTimer.current = null;
+      }
+      typeBuf.current = "";
+      streamedText.current = "";
+      pendingDone.current = null;
+      sawToken.current = false;
+      sendingRef.current = false;
+      streamingRef.current = false;
+      setSending(false);
+      setStreaming(false);
+      setFinalizing(false);
+      void refreshSession();
+      const text = friendlyInterviewError(msg);
+      toast.err(text);
+      setDisconnected(text === "发送失败，请再试一次");
+    },
+    [refreshSession, toast]
+  );
+
+  const wsEnabled =
+    !!info &&
+    (!finalizing || sending || streaming) &&
+    info.status === "active" &&
+    info.stage !== "FINISHED" &&
+    info.stage !== "SUMMARIZING";
+
+  const { resync, sendAnswer } = useInterviewWebSocket(
+    sessionId,
+    {
+      onOpen: () => {
+        setWsConnected(true);
+        setDisconnected(false);
+      },
+      onClose: () => {
+        setWsConnected(false);
+        if (wsEnabled && !sendingRef.current && !streamingRef.current) {
+          setDisconnected(true);
+        }
+      },
+      onSnapshot: (data) => {
+        if (sendingRef.current || streamingRef.current) return;
+        acceptSnapshot(data as SessionInfo);
+      },
+      onToken: handleStreamToken,
+      onDone: (data) => handleStreamDone(data),
+      onError: handleStreamError,
+    },
+    wsEnabled
+  );
+
+  useEffect(() => {
+    return () => {
+      if (typeTimer.current) clearInterval(typeTimer.current);
+    };
+  }, []);
+
+  function toggleTts() {
+    setTtsAutoPlay((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem(TTS_KEY, next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }
+
+  function openReport() {
+    if (openingReport) return;
+    setOpeningReport(true);
+    window.location.assign(`/report/${sessionId}`);
+  }
+
+  const [resuming, setResuming] = useState(false);
+
+  async function resumeInterview() {
+    if (resuming) return;
+    setResuming(true);
+    try {
+      await api(`/api/interview/session/${sessionId}/resume`, { method: "POST" });
+      load();
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "恢复面试失败，请重试");
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  async function quitInterview() {
+    if (quitting || sending || streaming) return;
+    const ok = window.confirm(
+      "确定中途退出本场面试吗？退出后暂不生成完整报告，之后随时可以从面试记录里恢复继续。"
+    );
+    if (!ok) return;
+    setQuitting(true);
+    try {
+      await api(`/api/interview/session/${sessionId}/abandon`, { method: "POST" });
+      window.location.assign("/dashboard");
+    } catch (e) {
+      setQuitting(false);
+      alert(e instanceof Error ? e.message : "退出失败，请重试");
+    }
+  }
+
+  function load() {
+    setLoadError("");
+    api<SessionInfo>(`/api/interview/session/${sessionId}`)
+      .then((d) => {
+        acceptSnapshot(d);
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) {
+          router.replace("/login");
+        } else {
+          setLoadError(e instanceof Error ? e.message : "加载失败");
+          setDisconnected(true);
+        }
+      });
+  }
+
+  useEffect(() => {
+    if (!getToken()) {
+      router.replace("/login");
+      return;
+    }
+    load();
+  }, [sessionId, router]);
+
+  useEffect(() => {
+    if (!info || info.status !== "active" || info.stage === "FINISHED") return;
+    // 提交期间即使 WebSocket 仍在线也要保留快照轮询，作为 done 事件
+    // 丢失、代理中断或服务端重连时的最终状态兜底。
+    const waitingForFinalReport = finalizing || info.stage === "SUMMARIZING";
+    if (wsConnected && !waitingForFinalReport && !info.processing && !sending && !streaming) return;
+    const id = window.setInterval(() => {
+      void refreshSession();
+    }, waitingForFinalReport ? 1500 : sending || streaming ? 5000 : 20000);
+    return () => window.clearInterval(id);
+  }, [info?.status, info?.stage, info?.processing, refreshSession, wsConnected, sending, streaming, finalizing]);
+
+  useEffect(() => {
+    const active = document.activeElement;
+    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) return;
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [msgs, streaming, info?.current_coding]);
+
+  useEffect(() => {
+    if (!info?.current_coding || info.stage !== "ASKING") return;
+    if (info.current_coding.templates_by_mode) return;
+    api<SessionInfo>(`/api/interview/session/${sessionId}`)
+      .then((d) => {
+        if (d.current_coding?.templates_by_mode) setInfo(d);
+      })
+      .catch(() => {});
+  }, [info?.current_coding, info?.stage, sessionId]);
+
+  async function send() {
+    const text = input.trim();
+    if (!text || sendingRef.current || sending || streaming || !info || info.processing) return;
+    const curProgress = progressKey(info);
+    const prev = pendingSubmission.current;
+    const canReuse = Boolean(
+      prev && prev.text === text && (!prev.progress || prev.progress === curProgress)
+    );
+    const pending = canReuse
+      ? { id: prev!.id, text, version: info.version, progress: curProgress }
+      : { id: newSubmissionId(), text, version: info.version, progress: curProgress };
+    pendingSubmission.current = pending;
+    saveDraft(`answer:${sessionId}`, { text: input, pending });
+    sendingRef.current = true;
+    setSending(true);
+    setFinalizing(false);
+    sawToken.current = false;
+    typeBuf.current = "";
+    streamedText.current = "";
+    pendingDone.current = null;
+    if (typeTimer.current) {
+      clearInterval(typeTimer.current);
+      typeTimer.current = null;
+    }
+    setMsgs((m) => [...m, { role: "candidate", text }]);
+    try {
+      if (sendAnswer(text, pending.id, pending.version)) return;
+
+      await streamPost(
+        `/api/interview/session/${sessionId}/answer/stream`,
+        { text, submission_id: pending.id, expected_version: pending.version },
+        {
+          onToken: handleStreamToken,
+          onDone: (raw) => handleStreamDone(raw as StreamDone),
+          onError: (msg) =>
+            handleStreamError(typeof msg === "string" ? msg : "发送失败，请重试"),
+        }
+      );
+    } catch (e) {
+      handleStreamError(e instanceof Error ? e.message : "发送失败，请刷新进度后重试");
+    }
+  }
+
+  async function onCodingSubmitted(_judge: unknown, _review: unknown, message: string) {
+    setMsgs((m) => [...m, { role: "interviewer", text: message, kind: "coding" }]);
+    try {
+      const d = await api<SessionInfo>(`/api/interview/session/${sessionId}`);
+      setInfo(d);
+      setMsgs(d.history);
+    } catch {
+      setDisconnected(true);
+    }
+  }
+
+  const showCoding = info?.current_coding && info.stage === "ASKING";
+  const isSummarizing = finalizing || info?.stage === "SUMMARIZING";
+  const isActive =
+    info?.status === "active" && info?.stage !== "FINISHED" && !isSummarizing;
+  const isAbandoned = info?.status === "abandoned";
+  const isFinished = info?.status === "finished" || info?.stage === "FINISHED";
+  // `total_rounds` is the answer budget used to decide whether a follow-up is
+  // allowed.  Reaching it does not mean the plan has ended: the current
+  // answer may still advance to the next planned question.  The previous
+  // `processing && rounds_used >= total_rounds` shortcut showed the report
+  // panel while that next question was being generated, which made the page
+  // say "面试已结束" and then display another question.  Only an explicit
+  // summarizing/terminal state may enter the finalizing UI.
+  const isFinalizingStage = isSummarizing;
+  const progressPercent =
+    info && info.total_rounds > 0
+      ? Math.max(0, Math.min(100, Math.round((info.rounds_used / info.total_rounds) * 100)))
+      : 0;
+
+  return (
+    <div className={s.workspace}>
+      <DisconnectOverlay
+        visible={disconnected && isActive}
+        onRetry={() => {
+          resync();
+          void refreshSession();
+        }}
+      />
+
+      <header className={s.topbar}>
+        <div className={s.topbarBrand}><Link href="/dashboard" aria-label="返回工作台"><Logo size="sm" /></Link><span className={s.topbarDivider} /><Link href="/dashboard" className={s.backLink}>← 工作台</Link></div>
+        <div className={s.topbarTitle}><span className={s.liveDot} /><span>{!info ? "正在连接面试" : isAbandoned ? "已中途退出" : isFinalizingStage ? "正在生成报告" : isActive ? "面试进行中" : "面试已结束"}</span><span className={s.roundText}>{info ? `${info.rounds_used} / ${info.total_rounds} 已作答` : ""}</span></div>
+        <div className={s.topbarActions}>{isActive && <button type="button" onClick={quitInterview} disabled={quitting || sending || streaming || Boolean(info?.processing)}>{quitting ? "退出中…" : "中途退出"}</button>}<Link href="/interview/new">新建面试</Link></div>
+      </header>
+
+      <div className={s.progressTrack} role="progressbar" aria-label="面试进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}>
+        <div
+          className={s.progressFill}
+          style={{ width: `${progressPercent}%` }}
+        />
+      </div>
+
+      <div className={s.body}>
+        {loadError ? <ErrorBanner message={loadError} onRetry={load} /> : null}
+
+        {showCoding && info?.current_coding ? (
+          <div className={s.codingArea}>
+            <div className="flex w-full flex-col gap-4">
+              <MessageTimeline messages={msgs} ttsAutoPlay={ttsAutoPlay} voiceEnabled={voiceEnabled} />
+              <ResizableCodingFrame>
+                <CodeEditor
+                  key={`${sessionId}-${info.current_coding.slug}-${info.current_coding.templates_by_mode ? "v2" : "v1"}`}
+                  sessionId={sessionId}
+                  version={info.version}
+                  progressKey={progressKey(info)}
+                  problem={info.current_coding}
+                  onSubmitted={onCodingSubmitted}
+                />
+              </ResizableCodingFrame>
+            </div>
+          </div>
+        ) : (
+          <div className={s.paperArea}>
+          <div className={s.paper}>
+            <div className={s.paperHeading}><span>JOBHUNTER / 模拟面试</span><span>{info ? `共 ${info.total_rounds} 轮练习` : "正在同步进度"}</span></div>
+            <div className={s.questionArea}>
+              <InterviewStagePanel
+                messages={msgs}
+                stage={info?.stage ?? ""}
+                roundsUsed={info?.rounds_used ?? 0}
+                totalRounds={info?.total_rounds ?? 0}
+                abandoned={isAbandoned}
+                finalizing={isFinalizingStage}
+              />
+            </div>
+
+            <div className={s.answerArea}>
+              {!isFinalizingStage && !isFinished && !isAbandoned ? (
+                <div className={s.answerHeading}>
+                  <h2>你的回答<span>YOUR ANSWER</span></h2>
+                  <span>{input.trim().length} 字</span>
+                </div>
+              ) : null}
+
+              <div className={s.answerContent}>
+                {isFinalizingStage ? (
+                  <InterviewFinalizingPanel abandoned={isAbandoned} finished={isFinished} />
+                ) : isFinished || isAbandoned ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-zinc-200 py-8 dark:border-zinc-700">
+                    <span className="inline-flex items-center gap-1.5 text-sm text-zinc-500">
+                      <IconSparkles className="h-4 w-4 text-sky-500" />
+                      {isAbandoned ? "本场已中途退出" : "面试已结束"}
+                    </span>
+                    {!isAbandoned ? (
+                      <button
+                        type="button"
+                        onClick={openReport}
+                        disabled={openingReport}
+                        className="rounded-xl bg-sky-600 px-5 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-70"
+                      >
+                        {openingReport ? "正在打开报告…" : "查看面试报告"}
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={resumeInterview}
+                          disabled={resuming}
+                          className="rounded-xl bg-sky-600 px-5 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-70"
+                        >
+                          {resuming ? "正在恢复…" : "继续本场面试"}
+                        </button>
+                        <Link
+                          href="/interview/new"
+                          className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
+                        >
+                          再开一场
+                        </Link>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {(sending || info?.processing) && !streaming ? (
+                      <div className="mb-2 flex items-center gap-2 rounded-xl border border-sky-100 bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-200">
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        正在评估你的回答，准备下一问…
+                      </div>
+                    ) : null}
+                    <div className={s.composerArea}>
+                      <AnswerComposer
+                        ref={composerRef}
+                        value={input}
+                        onChange={setInput}
+                        onSend={send}
+                        disabled={!isActive}
+                        sending={sending || streaming || Boolean(info?.processing)}
+                        voiceEnabled={voiceEnabled}
+                        sessionId={sessionId}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {!isFinalizingStage && !isFinished && !isAbandoned ? (
+                <p className={s.keyboardHint}><span><kbd>Enter</kbd> 发送 · <kbd>Shift + Enter</kbd> 换行</span><span>先组织思路，再从容回答。</span></p>
+              ) : null}
+            </div>
+          </div>
+          </div>
+        )}
+      </div>
+
+      <footer className={s.footer}>
+        <span>
+          已作答 <b>{info?.rounds_used ?? 0}</b> 题
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-full bg-sky-300" />
+          {sending ? "正在提交回答" : isFinished || isAbandoned ? "本场记录已保存" : input.trim() ? "草稿已保存在本机" : "准备好后开始回答"}
+        </span>
+      </footer>
+    </div>
+  );
+}

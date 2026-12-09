@@ -1,0 +1,77 @@
+# secrets
+**/.env
+**/.env.*
+!**/.env.example
+backend/.env
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# python
+backend/.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# 只提交应用启动所需的静态目录数据。私有语料和运行数据留在本地。
+/data/
+/backend/data/*
+!/backend/data/companies.json
+!/backend/data/job_roles.json
+!/backend/data/llm_providers.json
+!/backend/data/project_scenes.json
+/backend/graph/*
+!/backend/graph/.gitkeep
+/backend/logs/
+/backend/scripts/build_problems.py
+
+# frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+/frontend/scripts/shots.mjs
+frontend/shots/mianmian-home.png
+frontend/shots/mianmian-home-full.png
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/
+*.pem
+
+# 采集流水线产物 / 临时文件（题库与抓取结果不进仓库）
+ocr_temp/
+xhs_manual_collection.md
+bytedance_tiktok_0.png
+scrape_xhs_interview.py
+xhs_llm_interview_scraper.py
+xiaohongshu_rag_collector.py
+/scripts/
+face-agent-deploy*.tar.gz
+temp_post*.txt
+temp_append*.jsonl
+_asu-skills/
+_compare_gua/
+
+# misc
+*.log
+.cursor/
+
+# Keep the application branch free of offline material and local build products.
+/tmp/
+/output/
+/.chart-data-*/
+/docs/
+/design-preview/
+/skills/
+/backend/tests/
+/backend/pytest.ini
+/frontend/tests/
+/frontend/shots/
+/frontend/public/_preview_orig/
